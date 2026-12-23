@@ -373,7 +373,7 @@ impl Drop for AudioPlayback {
 /// Whether `new` sounds different from `old` for `comp`: a layer's timing, source, Audio / Solo /
 /// Effects switch, Audio Levels or effects, or the same for a nested comp. Other edits (video
 /// properties, names, labels) do not change the mix unless an audio expression can read them.
-fn audio_changed(old: &Project, new: &Project, comp: ItemId) -> bool {
+pub(crate) fn audio_changed(old: &Project, new: &Project, comp: ItemId) -> bool {
     audio_changed_inner(old, new, comp, &mut HashSet::new())
 }
 

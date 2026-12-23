@@ -2,7 +2,9 @@
 //!
 //! Each footage item's audio is summarised once into min/max peaks
 //! (`effectcraft_render::audio::footage_peaks`, [`BINS_PER_SEC`] bins per second) on a
-//! background thread; the timeline draws from that summary at any zoom.
+//! background thread; the timeline draws from that summary at any zoom. A precomp layer draws
+//! the same summary of its comp's mix (`effectcraft_render::audio::comp_peaks`), made again when
+//! an edit changes how the comp sounds.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -67,6 +69,30 @@ struct Entry {
     source: Arc<OnceLock<media_cache::Source>>,
 }
 
+/// A precomp's peaks, for the project they were mixed from.
+struct CompEntry {
+    /// Compared with the current project to tell whether the comp still sounds the same.
+    project: Arc<Project>,
+    duration: Tick,
+    /// `Some(None)` once a cancelled worker has stopped.
+    result: Arc<OnceLock<Option<Arc<Summary>>>>,
+    cancelled: Arc<AtomicBool>,
+    /// Keep the last peaks visible while the edited comp is mixed.
+    previous: Option<Arc<Summary>>,
+}
+
+impl CompEntry {
+    fn shown(&self) -> Option<Arc<Summary>> {
+        self.result.get().cloned().flatten().or_else(|| self.previous.clone())
+    }
+}
+
+impl Drop for CompEntry {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Keep only the latest request for each footage item. A worker finishing
 /// after a relink can fill only its own slot, never the replacement's.
 #[derive(Default)]
@@ -89,6 +115,8 @@ pub struct Cache {
     /// The summary a source reload retired, per item, with the key and path it was read
     /// for: [`summary`] keeps showing it while the replacement read runs.
     kept: Mutex<HashMap<ItemId, (PeakKey, String, Arc<Summary>)>>,
+    /// Precomp summaries ([`comp_summary`]).
+    comps: Mutex<HashMap<ItemId, CompEntry>>,
 }
 
 fn mark_missing(map: &mut HashMap<ItemId, Entry>, offline: &mut HashMap<ItemId, Arc<AtomicBool>>, item: ItemId) {
@@ -246,6 +274,10 @@ impl Cache {
             }
             Err(_) => false,
         };
+        // A comp's mix may read any of the purged footage.
+        if let Ok(mut comps) = self.comps.lock() {
+            comps.clear();
+        }
         let (Ok(mut m), Ok(mut offline), Ok(mut kept)) = (self.map.lock(), self.offline.lock(), self.kept.lock()) else { return source_reload };
         if !source_reload {
             m.clear();
@@ -277,11 +309,12 @@ impl Cache {
     }
 }
 
-/// The footage item whose audio a layer plays, when it has audio.
+/// The footage item or comp whose audio a layer plays, when it has audio.
 pub fn audio_item(project: &Project, l: &Layer) -> Option<ItemId> {
-    let LayerSource::Footage { item } = &l.source else { return None };
+    let (LayerSource::Footage { item } | LayerSource::Comp { item }) = &l.source else { return None };
     match &project.item(*item)?.kind {
         ItemKind::Footage(f) if f.has_audio && !f.missing => Some(*item),
+        ItemKind::Comp(_) if audio::comp_has_audio(project, *item) => Some(*item),
         _ => None,
     }
 }
@@ -574,9 +607,51 @@ fn decode_peaks(footage: &dyn FootageSource, item: ItemId, f: &Footage, expected
     if stale(&files) { None } else { peaks }
 }
 
+/// The summary of `comp`'s mix, started on first request and again once an edit changes how the
+/// comp sounds. One worker runs per comp: an outdated one is cancelled, and its replacement
+/// starts when it has stopped, so a drag never piles up mixes.
+fn comp_summary(app: &EffectcraftApp, ctx: &egui::Context, comp: ItemId) -> Option<Arc<Summary>> {
+    let project = &app.session.project;
+    let duration = project.comp(comp)?.duration;
+    let mut comps = app.waveforms.comps.lock().ok()?;
+    let mut previous = None;
+    if let Some(entry) = comps.get_mut(&comp) {
+        let same = Arc::ptr_eq(&entry.project, project) || (entry.duration == duration && !crate::audio::audio_changed(&entry.project, project, comp));
+        if same && !entry.cancelled.load(Ordering::Relaxed) {
+            entry.project = project.clone();
+            return entry.shown();
+        }
+        if entry.result.get().is_none() {
+            entry.cancelled.store(true, Ordering::Relaxed);
+            return entry.shown();
+        }
+        previous = entry.shown();
+    }
+    comps.retain(|id, _| project.comp(*id).is_some());
+    let entry = CompEntry { project: project.clone(), duration, result: Arc::default(), cancelled: Arc::default(), previous: previous.clone() };
+    let (result, cancelled) = (entry.result.clone(), entry.cancelled.clone());
+    let (project, footage, expr, ctx) = (project.clone(), app.session.footage.clone(), app.session.expr.clone(), ctx.clone());
+    if std::thread::Builder::new()
+        .name("ec-waveform-comp".into())
+        .spawn(move || {
+            let peaks = audio::comp_peaks(&project, footage.as_ref(), expr.as_deref(), comp, BINS_PER_SEC, || cancelled.load(Ordering::Relaxed));
+            let _ = result.set(peaks.map(|peaks| Arc::new(Summary { bins_per_sec: BINS_PER_SEC, peaks })));
+            ctx.request_repaint();
+        })
+        .is_ok()
+    {
+        comps.insert(comp, entry);
+    }
+    previous
+}
+
 /// The summary for `item`, starting its computation on first request.
 pub fn summary(app: &EffectcraftApp, ctx: &egui::Context, item: ItemId) -> Option<Arc<Summary>> {
-    let ItemKind::Footage(f) = &app.session.project.item(item)?.kind else { return None };
+    let f = match &app.session.project.item(item)?.kind {
+        ItemKind::Footage(f) => f,
+        ItemKind::Comp(_) => return comp_summary(app, ctx, item),
+        _ => return None,
+    };
     let mut m = app.waveforms.map.lock().ok()?;
     let mut offline = app.waveforms.offline.lock().ok()?;
     if f.missing {
@@ -1395,6 +1470,69 @@ mod tests {
         fn audio(&self, _: ItemId, _: &Footage, _: Tick, frames: usize, _: u32) -> Option<Vec<f32>> {
             Some(vec![0.5; frames * 2])
         }
+    }
+
+    /// A precomp layer shows the waveform of its comp's mix: both tracks inside it, at their
+    /// levels. An edit that changes the sound makes it again; any other edit keeps it.
+    #[test]
+    fn a_precomp_layer_shows_the_waveform_of_its_comps_mix() {
+        let mut app = EffectcraftApp::new(Default::default());
+        app.session.footage = Arc::new(Half);
+        let ctx = egui::Context::default();
+        let p = Arc::make_mut(&mut app.session.project);
+        let seconds = Tick::from_seconds_f64;
+        let track = |p: &mut Project, name: &str| {
+            let f = Footage { path: name.into(), kind: FootageKind::Audio, has_audio: true, duration: seconds(2.0), ..Default::default() };
+            p.add_item(name, Label::None, None, ItemKind::Footage(f))
+        };
+        let (music, whoosh) = (track(p, "music.wav"), track(p, "whoosh.wav"));
+        let base = Comp::new(64, 64, FrameRate::new(25, 1), seconds(2.0));
+        let mut inner = base.clone();
+        // The music plays throughout, the whoosh over the second half.
+        let first = build::layer(p, &base, "music", LayerSource::Footage { item: music }, (0, 0), None);
+        let mut second = build::layer(p, &base, "whoosh", LayerSource::Footage { item: whoosh }, (0, 0), None);
+        second.in_point = seconds(1.0);
+        inner.layers = vec![first, second].into();
+        let inner = p.add_item("Pre-comp", Label::None, None, ItemKind::Comp(inner.into()));
+        let layer = build::layer(p, &base, "Pre-comp", LayerSource::Comp { item: inner }, (0, 0), None);
+
+        assert_eq!(audio_item(&app.session.project, &layer), Some(inner));
+        let settled = |app: &EffectcraftApp| {
+            let end = Instant::now() + Duration::from_secs(30);
+            loop {
+                let shown = summary(app, &ctx, inner);
+                let done = app.waveforms.comps.lock().unwrap().get(&inner).is_some_and(|e| matches!(e.result.get(), Some(Some(_))));
+                if let (Some(s), true) = (shown, done) {
+                    return s;
+                }
+                assert!(Instant::now() < end, "the waveform never finished");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let peak = |s: &Summary, t: f64| s.peaks[(t * f64::from(s.bins_per_sec)) as usize][1];
+        let both = settled(&app);
+        assert!(peak(&both, 0.5) > 0.0, "the music is drawn");
+        assert!(peak(&both, 1.5) > peak(&both, 0.5), "the whoosh adds to it");
+
+        let edit = |app: &mut EffectcraftApp, change: &dyn Fn(&mut Layer)| {
+            let ItemKind::Comp(c) = &mut Arc::make_mut(&mut app.session.project).item_mut(inner).unwrap().kind else { panic!() };
+            let c = Arc::make_mut(c);
+            let mut layers: Vec<Layer> = c.layers.iter().cloned().collect();
+            change(&mut layers[1]);
+            c.layers = layers.into();
+        };
+        edit(&mut app, &|l| l.name = "renamed".into());
+        assert!(Arc::ptr_eq(&both, &settled(&app)), "a rename keeps the waveform");
+        edit(&mut app, &|l| l.switches.audio = false);
+        assert!(summary(&app, &ctx, inner).is_some(), "the last waveform stays while the new one is made");
+        let music_only = settled(&app);
+        assert_eq!(peak(&music_only, 1.5), peak(&music_only, 0.5), "the muted whoosh is gone");
+
+        // Nothing to hear inside: no waveform to offer.
+        let silent = Arc::make_mut(&mut app.session.project).add_item("Silent", Label::None, None, ItemKind::Comp(base.into()));
+        let mut quiet = layer;
+        quiet.source = LayerSource::Comp { item: silent };
+        assert_eq!(audio_item(&app.session.project, &quiet), None);
     }
 
     /// #3224: keyframed Audio Levels scale the drawn waveform at the layer time the mix reads

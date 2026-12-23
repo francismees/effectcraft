@@ -446,6 +446,30 @@ pub fn try_footage_peaks(
     peaks_from(|t, n, rate| footage.try_audio(item, f, t, n, rate), duration, bins_per_sec)
 }
 
+/// Peak summary of what a layer showing `comp` plays: the comp's mix ([`mix_comp`]) from comp
+/// time 0 over its duration, summarised as [`footage_peaks`] does. `None` when `cancelled`
+/// answered true before the end (it is asked before each one-second chunk).
+pub fn comp_peaks(
+    project: &Project,
+    footage: &dyn FootageSource,
+    expr: Option<&dyn ExprHost>,
+    comp: ItemId,
+    bins_per_sec: u32,
+    cancelled: impl Fn() -> bool,
+) -> Option<Vec<[f32; 4]>> {
+    let duration = project.comp(comp)?.duration;
+    let mut stopped = false;
+    let read = |t, n, rate| {
+        stopped = cancelled();
+        Ok::<_, std::convert::Infallible>((!stopped).then(|| mix_comp(project, footage, expr, comp, t, n, rate)))
+    };
+    let peaks = match peaks_from(read, duration, bins_per_sec) {
+        Ok((peaks, _)) => peaks,
+        Err(never) => match never {},
+    };
+    (!stopped).then_some(peaks)
+}
+
 type PeaksRead<E> = (Vec<[f32; 4]>, Option<E>);
 
 fn peaks_from<E>(mut read: impl FnMut(Tick, usize, u32) -> Result<Option<Vec<f32>>, E>, duration: Tick, bins_per_sec: u32) -> Result<PeaksRead<E>, E> {

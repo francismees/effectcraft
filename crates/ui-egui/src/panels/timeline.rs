@@ -44,7 +44,7 @@ enum RowKind {
         uid: u64,
         lines: usize,
     },
-    /// Audio > Waveform of a footage layer with audio (drawn from the item's peak summary).
+    /// Audio > Waveform of a footage or precomp layer with audio (drawn from the item's peak summary).
     Waveform {
         item: u64,
     },
@@ -1383,7 +1383,7 @@ fn build_rows(app: &EffectcraftApp, comp: &Comp) -> Vec<Row> {
                     });
                     if open {
                         push_group(&mut rows, l, g, 2, &tl.open_groups);
-                        // Audio > Waveform > Waveform (footage with audio).
+                        // Audio > Waveform > Waveform (footage or a precomp with audio).
                         if g.match_id == "audio"
                             && let Some(item) = super::waveform::audio_item(&app.session.project, l)
                         {
